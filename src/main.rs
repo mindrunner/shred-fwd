@@ -1,10 +1,14 @@
+mod batch;
+mod pipeline;
+
 use std::io;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
 
@@ -37,6 +41,10 @@ struct Args {
     #[arg(long, default_value = "")]
     iface: String,
 
+    /// Request this many SO_RCVBUF bytes. Omit to keep the kernel default.
+    #[arg(long, value_parser = clap::value_parser!(i32).range(1..))]
+    rcvbuf: Option<i32>,
+
     /// Port for Prometheus metrics HTTP endpoint
     #[arg(long, default_value = "9400")]
     metrics_port: u16,
@@ -47,7 +55,16 @@ struct Args {
 }
 
 // Shared atomic counters for metrics
+#[derive(Default)]
 struct Metrics {
+    latency: Latency,
+    send_errors: AtomicU64,
+    queue_slots: AtomicUsize,
+    queue_peak_slots: AtomicUsize,
+    queue_depth: AtomicU64,
+    queue_high_watermark: AtomicU64,
+    queue_dropped: AtomicU64,
+    rcvbuf: i32,
     packets_received: AtomicU64,
     packets_forwarded: AtomicU64,
     packets_dropped: AtomicU64,
@@ -56,25 +73,43 @@ struct Metrics {
 }
 
 impl Metrics {
-    fn new() -> Self {
-        Self {
-            packets_received: AtomicU64::new(0),
-            packets_forwarded: AtomicU64::new(0),
-            packets_dropped: AtomicU64::new(0),
-            bytes_forwarded: AtomicU64::new(0),
-            last_packet_ts: AtomicU64::new(0),
-        }
+    fn new(rcvbuf: i32) -> Self {
+        Self { rcvbuf, ..Self::default() }
     }
 
     fn render(&self) -> String {
-        format!(
-            "# HELP shred_fwd_packets_received_total Packets captured from AF_PACKET\n\
+        let mut text = format!(
+            "# HELP shred_fwd_send_errors_total Failed UDP sends across all destinations\n\
+             # TYPE shred_fwd_send_errors_total counter\n\
+             shred_fwd_send_errors_total {}\n\
+             # HELP shred_fwd_queue_depth_slots Slots occupied by queued payloads\n\
+             # TYPE shred_fwd_queue_depth_slots gauge\n\
+             shred_fwd_queue_depth_slots {}\n\
+             # HELP shred_fwd_queue_high_watermark_slots Peak occupied slots since start\n\
+             # TYPE shred_fwd_queue_high_watermark_slots gauge\n\
+             shred_fwd_queue_high_watermark_slots {}\n\
+             # HELP shred_fwd_queue_capacity_slots Total slots available to the queue\n\
+             # TYPE shred_fwd_queue_capacity_slots gauge\n\
+             shred_fwd_queue_capacity_slots {}\n\
+             # HELP shred_fwd_queue_depth_packets Packets waiting for the sender\n\
+             # TYPE shred_fwd_queue_depth_packets gauge\n\
+             shred_fwd_queue_depth_packets {}\n\
+             # HELP shred_fwd_queue_high_watermark_packets Peak queued packets since start\n\
+             # TYPE shred_fwd_queue_high_watermark_packets gauge\n\
+             shred_fwd_queue_high_watermark_packets {}\n\
+             # HELP shred_fwd_queue_dropped_total Packets dropped when the queue was full\n\
+             # TYPE shred_fwd_queue_dropped_total counter\n\
+             shred_fwd_queue_dropped_total {}\n\
+             # HELP shred_fwd_rcvbuf_bytes Effective AF_PACKET receive buffer in bytes\n\
+             # TYPE shred_fwd_rcvbuf_bytes gauge\n\
+             shred_fwd_rcvbuf_bytes {}\n\
+             # HELP shred_fwd_packets_received_total Packets captured from AF_PACKET\n\
              # TYPE shred_fwd_packets_received_total counter\n\
              shred_fwd_packets_received_total {}\n\
              # HELP shred_fwd_packets_forwarded_total Packets successfully sent\n\
              # TYPE shred_fwd_packets_forwarded_total counter\n\
              shred_fwd_packets_forwarded_total {}\n\
-             # HELP shred_fwd_packets_dropped_total AF_PACKET ring buffer drops\n\
+             # HELP shred_fwd_packets_dropped_total AF_PACKET socket drops\n\
              # TYPE shred_fwd_packets_dropped_total counter\n\
              shred_fwd_packets_dropped_total {}\n\
              # HELP shred_fwd_bytes_forwarded_total Bytes forwarded\n\
@@ -83,12 +118,58 @@ impl Metrics {
              # HELP shred_fwd_last_packet_timestamp_seconds Unix timestamp of last received packet\n\
              # TYPE shred_fwd_last_packet_timestamp_seconds gauge\n\
              shred_fwd_last_packet_timestamp_seconds {}\n",
+            self.send_errors.load(Ordering::Relaxed),
+            self.queue_slots.load(Ordering::Relaxed),
+            self.queue_peak_slots.load(Ordering::Relaxed),
+            pipeline::SLOTS,
+            self.queue_depth.load(Ordering::Relaxed),
+            self.queue_high_watermark.load(Ordering::Relaxed),
+            self.queue_dropped.load(Ordering::Relaxed),
+            self.rcvbuf,
             self.packets_received.load(Ordering::Relaxed),
             self.packets_forwarded.load(Ordering::Relaxed),
             self.packets_dropped.load(Ordering::Relaxed),
             self.bytes_forwarded.load(Ordering::Relaxed),
             self.last_packet_ts.load(Ordering::Relaxed),
-        )
+        );
+        self.latency.render(&mut text);
+        text
+    }
+}
+
+const BUCKETS_US: [u64; 12] = [10, 25, 50, 100, 250, 500, 1000, 5000, 10000, 50000, 100000, 500000];
+
+#[derive(Default)]
+struct Latency {
+    bins: [AtomicU64; BUCKETS_US.len() + 1],
+    sum_ns: AtomicU64,
+}
+
+impl Latency {
+    fn observe(&self, elapsed: Duration) {
+        let ns = elapsed.as_nanos() as u64;
+        let index = BUCKETS_US.partition_point(|us| us * 1000 < ns);
+        self.sum_ns.fetch_add(ns, Ordering::Relaxed);
+        self.bins[index].fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn render(&self, text: &mut String) {
+        use std::fmt::Write;
+        let name = "shred_fwd_forwarding_latency_seconds";
+        writeln!(text, "# HELP {name} Time from batch receive to completion of send attempts")
+            .unwrap();
+        writeln!(text, "# TYPE {name} histogram").unwrap();
+        let mut count = 0;
+        for (limit, bin) in BUCKETS_US.iter().zip(&self.bins) {
+            count += bin.load(Ordering::Relaxed);
+            let seconds = *limit as f64 / 1e6;
+            writeln!(text, "{name}_bucket{{le=\"{seconds}\"}} {count}").unwrap();
+        }
+        count += self.bins[BUCKETS_US.len()].load(Ordering::Relaxed);
+        writeln!(text, "{name}_bucket{{le=\"+Inf\"}} {count}").unwrap();
+        writeln!(text, "{name}_count {count}").unwrap();
+        let sum = self.sum_ns.load(Ordering::Relaxed) as f64 / 1e9;
+        writeln!(text, "{name}_sum {sum}").unwrap();
     }
 }
 
@@ -187,13 +268,16 @@ fn build_bpf_filter(port: u16, dst_ip: Option<Ipv4Addr>) -> Vec<libc::sock_filte
     filter
 }
 
-fn open_af_packet(iface: &str, port: u16, dst_ip: Option<Ipv4Addr>) -> io::Result<i32> {
-    let fd = unsafe {
+fn open_af_packet(iface: &str, port: u16, dst_ip: Option<Ipv4Addr>) -> io::Result<OwnedFd> {
+    let raw = unsafe {
         libc::socket(libc::AF_PACKET, libc::SOCK_DGRAM, (libc::ETH_P_IP as u16).to_be() as i32)
     };
-    if fd < 0 {
+    if raw < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: socket returned a fresh descriptor owned by this process.
+    let socket = unsafe { OwnedFd::from_raw_fd(raw) };
+    let fd = socket.as_raw_fd();
 
     // Ignore outgoing packets, only capture incoming
     let val: libc::c_int = 1;
@@ -210,23 +294,10 @@ fn open_af_packet(iface: &str, port: u16, dst_ip: Option<Ipv4Addr>) -> io::Resul
         // Without it the socket also captures what this host sends, and a
         // destination on the captured port would feed the forwarder itself.
         let err = io::Error::last_os_error();
-        unsafe { libc::close(fd) };
         return Err(io::Error::new(
             err.kind(),
             format!("PACKET_IGNORE_OUTGOING (Linux 4.20 or newer): {err}"),
         ));
-    }
-
-    // Large receive buffer to avoid drops
-    let rcvbuf: libc::c_int = 16 * 1024 * 1024; // 16 MB
-    unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_RCVBUF,
-            &rcvbuf as *const _ as *const libc::c_void,
-            mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
     }
 
     // Attach BPF filter
@@ -245,7 +316,6 @@ fn open_af_packet(iface: &str, port: u16, dst_ip: Option<Ipv4Addr>) -> io::Resul
         )
     };
     if ret < 0 {
-        unsafe { libc::close(fd) };
         return Err(io::Error::last_os_error());
     }
 
@@ -264,17 +334,53 @@ fn open_af_packet(iface: &str, port: u16, dst_ip: Option<Ipv4Addr>) -> io::Resul
             )
         };
         if ret < 0 {
-            unsafe { libc::close(fd) };
             return Err(io::Error::last_os_error());
         }
     }
 
-    Ok(fd)
+    Ok(socket)
+}
+
+fn receive_buffer(fd: i32, requested: Option<i32>) -> io::Result<i32> {
+    if let Some(size) = requested {
+        // SAFETY: size is a live c_int for the duration of setsockopt.
+        let ret = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&raw const size).cast(),
+                mem::size_of_val(&size) as libc::socklen_t,
+            )
+        };
+        if ret < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    let mut size: libc::c_int = 0;
+    let mut len = mem::size_of_val(&size) as libc::socklen_t;
+    // SAFETY: size and len are writable for the supplied option length.
+    let ret = unsafe {
+        libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, (&raw mut size).cast(), &mut len)
+    };
+    if ret < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if let Some(request) = requested {
+        log::info!("SO_RCVBUF requested={request} effective={size} bytes");
+        // Linux reports twice the accepted request, including socket overhead.
+        if i64::from(size) < 2 * i64::from(request) {
+            log::warn!("kernel capped SO_RCVBUF, check net.core.rmem_max");
+        }
+    } else {
+        log::info!("SO_RCVBUF kernel default effective={size} bytes");
+    }
+    Ok(size)
 }
 
 /// Packets the socket dropped since the last call. Reading PACKET_STATISTICS
 /// resets the kernel's counters, so every call returns only the new drops.
-fn get_packet_drops(fd: i32) -> u64 {
+fn get_packet_drops(fd: i32) -> io::Result<u64> {
     let mut stats: libc::tpacket_stats = unsafe { mem::zeroed() };
     let mut len = mem::size_of::<libc::tpacket_stats>() as libc::socklen_t;
     let ret = unsafe {
@@ -287,9 +393,26 @@ fn get_packet_drops(fd: i32) -> u64 {
         )
     };
     if ret < 0 {
-        return 0;
+        return Err(io::Error::last_os_error());
     }
-    stats.tp_drops as u64
+    Ok(stats.tp_drops.into())
+}
+
+fn start_drop_sampler(socket: OwnedFd, metrics: Arc<Metrics>) {
+    thread::Builder::new()
+        .name("packet-stats".into())
+        .spawn(move || loop {
+            thread::sleep(Duration::from_secs(1));
+            match get_packet_drops(socket.as_raw_fd()) {
+                Ok(0) => {}
+                Ok(drops) => {
+                    let total = metrics.packets_dropped.fetch_add(drops, Ordering::Relaxed) + drops;
+                    log::warn!("AF_PACKET dropped {drops} packets (total: {total})");
+                }
+                Err(e) => log::error!("PACKET_STATISTICS: {e}"),
+            }
+        })
+        .expect("failed to start packet statistics thread");
 }
 
 fn now_secs() -> u64 {
@@ -386,68 +509,21 @@ fn main() {
         std::process::exit(1);
     });
 
-    let metrics = Arc::new(Metrics::new());
+    let rcvbuf = receive_buffer(af_fd.as_raw_fd(), args.rcvbuf).unwrap_or_else(|e| {
+        log::error!("SO_RCVBUF: {e}");
+        std::process::exit(1);
+    });
+    let metrics = Arc::new(Metrics::new(rcvbuf));
+    start_drop_sampler(af_fd.try_clone().expect("duplicate capture socket"), metrics.clone());
     start_metrics_server(
         SocketAddr::new(args.metrics_bind, args.metrics_port),
         Arc::clone(&metrics),
     );
 
-    let mut buf = [0u8; 65535];
-
-    loop {
-        let n = unsafe {
-            libc::recvfrom(
-                af_fd,
-                buf.as_mut_ptr() as *mut libc::c_void,
-                buf.len(),
-                0,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            log::error!("recvfrom error: {err}");
-            continue;
-        }
-        let n = n as usize;
-        if n < 28 {
-            // Minimum: 20 byte IP header + 8 byte UDP header
-            continue;
-        }
-
-        metrics.packets_received.fetch_add(1, Ordering::Relaxed);
-        metrics.last_packet_ts.store(now_secs(), Ordering::Relaxed);
-
-        let Some(payload) = udp_payload(&buf[..n]) else {
-            continue;
-        };
-
-        // Forward to all destinations
-        for dest in &destinations {
-            match send_sock.send_to(payload, dest) {
-                Ok(sent) => {
-                    metrics.packets_forwarded.fetch_add(1, Ordering::Relaxed);
-                    metrics.bytes_forwarded.fetch_add(sent as u64, Ordering::Relaxed);
-                }
-                Err(e) => {
-                    log::warn!("send_to {dest} failed: {e}");
-                }
-            }
-        }
-
-        // Periodically check for AF_PACKET drops
-        let received = metrics.packets_received.load(Ordering::Relaxed);
-        if received.is_multiple_of(10000) {
-            let drops = get_packet_drops(af_fd);
-            if drops > 0 {
-                let total = metrics.packets_dropped.fetch_add(drops, Ordering::Relaxed) + drops;
-                log::warn!("AF_PACKET dropped {drops} packets (total: {total})");
-            }
-        }
+    let sender = batch::Sender::new(send_sock, destinations);
+    if let Err(e) = pipeline::run(af_fd, sender, metrics) {
+        log::error!("forwarding stopped: {e}");
+        std::process::exit(1);
     }
 }
 
@@ -585,7 +661,7 @@ mod tests {
 
     #[test]
     fn metrics_render_every_counter() {
-        let metrics = Metrics::new();
+        let metrics = Metrics::new(212992);
         metrics.packets_received.store(3, Ordering::Relaxed);
         metrics.packets_forwarded.store(6, Ordering::Relaxed);
         metrics.packets_dropped.store(1, Ordering::Relaxed);
