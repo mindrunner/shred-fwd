@@ -24,7 +24,7 @@ impl Receiver {
         let mut messages: [libc::mmsghdr; BATCH] = unsafe { mem::zeroed() };
         let mut iov = [libc::iovec { iov_base: ptr::null_mut(), iov_len: MAX_FRAME }; BATCH];
         for ((msg, buf), frame) in
-            messages.iter_mut().zip(&mut iov).zip(self.frames.chunks_exact_mut(MAX_FRAME))
+            messages.iter_mut().zip(&mut iov).zip(self.frames.as_chunks_mut::<MAX_FRAME>().0)
         {
             buf.iov_base = frame.as_mut_ptr().cast();
             msg.msg_hdr.msg_iov = buf;
@@ -48,7 +48,9 @@ impl Receiver {
         let lengths = messages.map(|msg| msg.msg_len as usize);
         Ok(self
             .frames
-            .chunks_exact(MAX_FRAME)
+            .as_chunks::<MAX_FRAME>()
+            .0
+            .iter()
             .zip(lengths)
             .take(count as usize)
             .map(|(frame, len)| &frame[..len]))
